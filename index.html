@@ -4,6 +4,10 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>우리 가족 가계부 (실시간 공유)</title>
+    <link rel="manifest" href="manifest.json">
+    <meta name="theme-color" content="#0f172a">
+    <link rel="apple-touch-icon" href="icon-192.png">
+    <script>if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');</script>
     <!-- Tailwind CSS CDN -->
     <script src="https://cdn.tailwindcss.com"></script>
     <!-- Day.js 라이브러리 -->
@@ -13,8 +17,8 @@
 
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-        import { getFirestore, collection, onSnapshot, doc, deleteDoc, query, addDoc, setDoc, updateDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, onSnapshot, doc, deleteDoc, query, addDoc, setDoc, updateDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
         
         // --- Firebase Config (household-ledger-app) ---
         const firebaseConfig = {
@@ -28,7 +32,8 @@
         }; 
         
         const app = initializeApp(firebaseConfig);
-        const db = getFirestore(app);
+        // 오프라인 저장: 끊겨도 입력되고, 연결되면 자동 전송
+        const db = initializeFirestore(app, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) });
         const auth = getAuth(app);
 
         // 가족 공유를 위한 고정 데이터 경로
@@ -60,23 +65,28 @@
         window.categoryList = [];
 
         // 앱 초기화 및 데이터 동기화
-        window.initApp = async () => {
-            try {
-                await signInAnonymously(auth);
-                const userIdDisplay = document.getElementById('user-id');
-                if (userIdDisplay) userIdDisplay.textContent = "가족 공유 모드";
-                startDataSync();
-            } catch (error) {
-                console.error("Firebase Init Error:", error);
-            }
+        window.initApp = () => {
+            let started = false;
+            onAuthStateChanged(auth, user => {
+                if (user) {
+                    document.getElementById('user-id').textContent = "가족 공유 모드";
+                    if (!started) { started = true; startDataSync(); }
+                } else signInAnonymously(auth).catch(() => {
+                    document.getElementById('sync-status').textContent = '처음 한 번은 인터넷 연결이 필요해요';
+                });
+            });
         };
+        const esc = v => String(v ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+        const COLORS = ['#6366f1','#f43f5e','#f59e0b','#10b981','#0ea5e9','#8b5cf6','#f97316','#64748b'];
+        const colorOf = n => COLORS[Math.max(0, window.categoryList.findIndex(c => c.name === n)) % COLORS.length];
+        const short = n => n >= 10000 ? +(n / 10000).toFixed(1) + '만' : n.toLocaleString();
 
         function startDataSync() {
             const settingsRef = doc(db, SHARED_SETTINGS_PATH);
             onSnapshot(settingsRef, (docSnap) => {
                 if (docSnap.exists() && docSnap.data().list) {
                     window.categoryList = docSnap.data().list;
-                } else {
+                } else if (!docSnap.metadata.fromCache) {
                     window.categoryList = DEFAULT_CATEGORIES;
                     setDoc(settingsRef, { list: DEFAULT_CATEGORIES }, { merge: true });
                 }
@@ -84,7 +94,7 @@
             });
 
             const entriesRef = collection(db, SHARED_ENTRIES_PATH);
-            onSnapshot(query(entriesRef), (snapshot) => {
+            onSnapshot(query(entriesRef), { includeMetadataChanges: true }, (snapshot) => {
                 window.allLedgerData = [];
                 snapshot.forEach(doc => {
                     window.allLedgerData.push({ id: doc.id, ...doc.data() });
@@ -93,7 +103,7 @@
                 const statusEl = document.getElementById('sync-status');
                 const btnEl = document.getElementById('submit-btn');
                 if(statusEl) {
-                    statusEl.textContent = '● 실시간 동기화 중';
+                    statusEl.textContent = !navigator.onLine ? '● 오프라인 (기기에 저장 중)' : snapshot.metadata.hasPendingWrites ? '● 전송 중' : snapshot.metadata.fromCache ? '● 연결 중' : '● 실시간 동기화 중';
                     statusEl.className = 'text-yellow-400 font-bold';
                 }
                 if(btnEl) btnEl.disabled = false;
@@ -164,7 +174,10 @@
                 let totalMonthSum = 0;
                 let tempColorIdx = 0;
 
-                window.visibleCategories.forEach(cat => {
+                const extra = Object.keys(window.categoriesSum).filter(n => !window.visibleCategories.some(c => c.name === n)).map(name => ({ name }));
+                const monthTotal = monthlyData.reduce((a, d) => a + (Number(d.amount) || 0), 0);
+
+                [...window.visibleCategories, ...extra].forEach(cat => {
                     const items = window.categoriesSum[cat.name] || [];
                     const sum = items.reduce((acc, cur) => acc + (Number(cur.amount) || 0), 0);
                     totalMonthSum += sum;
@@ -176,13 +189,12 @@
                     }
 
                     const div = document.createElement('div');
-                    div.className = `p-4 border rounded-2xl flex justify-between items-center transition cursor-pointer hover:opacity-80 shadow-sm ${colorClass}`;
+                    div.className = `p-4 border rounded-2xl transition cursor-pointer hover:opacity-80 shadow-sm ${colorClass}`;
+                    const pct = monthTotal ? Math.round(sum / monthTotal * 100) : 0;
                     div.innerHTML = `
-                        <span class="font-bold tracking-tight">
-                            ${cat.name} 
-                            <small class="opacity-50 ml-1">(${items.length})</small>
-                        </span>
-                        <span class="font-black text-indigo-600">${sum.toLocaleString()}원</span>`;
+                        <div class="flex justify-between"><span class="font-bold"><span style="color:${colorOf(cat.name)}">●</span> ${esc(cat.name)} <small class="opacity-50">(${items.length})</small></span>
+                        <span class="font-black">${sum.toLocaleString()}원 <small class="opacity-50">${pct}%</small></span></div>
+                        <div class="mt-2 h-1.5 rounded-full bg-slate-100"><div class="h-1.5 rounded-full" style="width:${pct}%;background:${colorOf(cat.name)}"></div></div>`;
                     div.onclick = () => window.showCategoryDetail(cat.name, items);
                     sidebar.appendChild(div);
                 });
@@ -201,13 +213,17 @@
                 for(let i=0; i<startDay; i++) {
                     calendarDays.innerHTML += `<div class="day-cell empty-cell"></div>`;
                 }
+                const daily = {};
+                monthlyData.forEach(d => daily[d.date] = (daily[d.date] || 0) + (Number(d.amount) || 0));
+                const max = Math.max(1, ...Object.values(daily));
                 for(let i=1; i<=daysInMonth; i++) {
                     const dateStr = window.currentCalendarDate.date(i).format('YYYY-MM-DD');
                     const dayData = (window.allLedgerData || []).filter(d => d.date === dateStr);
                     const daySum = dayData.reduce((acc, cur) => acc + (Number(cur.amount)||0), 0);
                     const div = document.createElement('div');
                     div.className = `day-cell ${dateStr === dayjs().format('YYYY-MM-DD') ? 'is-today' : ''}`;
-                    div.innerHTML = `<div class="date-number">${i}</div>` + (daySum > 0 ? `<div class="total-amount">${daySum.toLocaleString()}</div>` : '');
+                    div.innerHTML = `<div class="date-number">${i}</div>` + (daySum > 0 ? `<div class="dots">${[...new Set(dayData.map(d => d.category))].slice(0, 4).map(n => `<i style="background:${colorOf(n)}"></i>`).join('')}</div><div class="total-amount">${short(daySum)}</div>` : '');
+                    if (daySum > 0) div.style.backgroundColor = `rgba(244,63,94,${0.06 + 0.2 * daySum / max})`;
                     div.onclick = () => window.openDayModal(dateStr, dayData);
                     calendarDays.appendChild(div);
                 }
@@ -224,8 +240,8 @@
                 li.className = 'flex justify-between items-center p-3.5 bg-white rounded-2xl border border-slate-100 cursor-pointer hover:bg-slate-50 shadow-sm transition active:scale-[0.98]';
                 li.innerHTML = `
                     <div class="flex-grow" onclick="window.openEditModal('${d.id}')">
-                        <span class="text-[10px] bg-indigo-50 text-indigo-500 px-1.5 py-0.5 rounded-md mr-2 font-black uppercase">${d.category}</span>
-                        <span class="text-sm font-bold text-slate-700">${d.item}</span> 
+                        <span class="text-[10px] bg-indigo-50 text-indigo-500 px-1.5 py-0.5 rounded-md mr-2 font-black uppercase">${esc(d.category)}</span>
+                        <span class="text-sm font-bold text-slate-700">${esc(d.item)}</span> 
                         <span class="text-[10px] text-slate-400 ml-2 font-medium">${d.date.slice(5)}</span>
                     </div>
                     <div class="flex items-center">
@@ -288,8 +304,8 @@
                     list.innerHTML += `
                         <li class="flex justify-between items-center p-3 border-b border-slate-50 hover:bg-slate-50 cursor-pointer transition">
                             <div class="flex-grow" onclick="window.openEditModal('${d.id}')">
-                                <span class="text-slate-700 font-bold text-sm">${d.item}</span> 
-                                <small class="text-slate-400 ml-1 font-medium">(${d.category})</small>
+                                <span class="text-slate-700 font-bold text-sm">${esc(d.item)}</span> 
+                                <small class="text-slate-400 ml-1 font-medium">(${esc(d.category)})</small>
                             </div>
                             <div class="flex items-center">
                                 <b class="text-rose-500 font-black" onclick="window.openEditModal('${d.id}')">${Number(d.amount).toLocaleString()}</b> 
@@ -304,6 +320,8 @@
             document.getElementById('modal-backdrop').classList.add('flex');
         };
 
+        window.addEventListener('offline', () => document.getElementById('sync-status').textContent = '● 오프라인 (기기에 저장 중)');
+
         window.closeModal = () => {
             document.getElementById('modal-backdrop').classList.add('hidden');
             document.getElementById('modal-backdrop').classList.remove('flex');
@@ -314,7 +332,9 @@
             if (!entry) return;
             document.getElementById('edit-entry-id').value = id;
             document.getElementById('edit-gl-date').value = entry.date;
-            document.getElementById('edit-gl-category').value = entry.category;
+            const sel = document.getElementById('edit-gl-category');
+            if (![...sel.options].some(o => o.value === entry.category)) sel.add(new Option(entry.category));
+            sel.value = entry.category;
             document.getElementById('edit-gl-item').value = entry.item;
             document.getElementById('edit-gl-amount').value = entry.amount;
             document.getElementById('edit-modal-backdrop').classList.remove('hidden');
@@ -346,7 +366,7 @@
             const list = document.getElementById('category-detail-list');
             list.innerHTML = data.map(d => `
                 <li class="flex justify-between p-3 border-b border-slate-50 hover:bg-slate-50 cursor-pointer transition" onclick="window.openEditModal('${d.id}')">
-                    <span><small class="text-slate-400 mr-2 font-medium">${d.date}</small><span class="font-bold text-slate-700">${d.item}</span></span>
+                    <span><small class="text-slate-400 mr-2 font-medium">${d.date}</small><span class="font-bold text-slate-700">${esc(d.item)}</span></span>
                     <span class="font-black text-rose-500">${Number(d.amount).toLocaleString()}원</span>
                 </li>`).join('');
             document.getElementById('category-modal-backdrop').classList.remove('hidden'); 
@@ -442,6 +462,8 @@
     
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        .dots { display:flex; gap:2px; margin-top:4px; } .dots i { width:6px; height:6px; border-radius:50%; }
+        @media (max-width:640px) { .day-cell { height:64px; padding:3px; min-width:0; } .total-amount { font-size:0.65rem; } }
         body { font-family: 'Inter', sans-serif; background-color: #f8fafc; }
         .scroll-list::-webkit-scrollbar { width: 6px; }
         .scroll-list::-webkit-scrollbar-thumb { background-color: #e2e8f0; border-radius: 3px; }
