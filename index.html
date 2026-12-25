@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>우리 가족 가계부 (실시간 공유)</title>
+    <title>내 가계부</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#0f172a">
     <link rel="apple-touch-icon" href="icon-192.png">
@@ -17,8 +17,8 @@
 
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
-        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-        import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, onSnapshot, doc, deleteDoc, query, addDoc, setDoc, updateDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, writeBatch, collection, onSnapshot, doc, deleteDoc, query, addDoc, setDoc, updateDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
         
         // --- Firebase Config (household-ledger-app) ---
         const firebaseConfig = {
@@ -65,21 +65,89 @@
         window.categoryList = [];
 
         // 앱 초기화 및 데이터 동기화
+        const $ = id => document.getElementById(id);
         window.initApp = () => {
             let started = false;
             onAuthStateChanged(auth, user => {
-                if (user) {
-                    document.getElementById('user-id').textContent = "가족 공유 모드";
-                    if (!started) { started = true; startDataSync(); }
-                } else signInAnonymously(auth).catch(() => {
-                    document.getElementById('sync-status').textContent = '처음 한 번은 인터넷 연결이 필요해요';
-                });
+                const ok = !!user && !user.isAnonymous;
+                $('login-screen').style.display = ok ? 'none' : 'flex';
+                if (ok) {
+                    $('user-id').textContent = user.email;
+                    if (!started) { started = true; startDataSync(); startRecurring(); }
+                } else if (started) location.reload();
             });
+            $('login-form').onsubmit = async e => {
+                e.preventDefault();
+                $('login-msg').textContent = '확인 중...';
+                try {
+                    await signInWithEmailAndPassword(auth, $('login-email').value.trim(), $('login-pw').value);
+                    $('login-pw').value = ''; $('login-msg').textContent = '';
+                } catch (err) {
+                    $('login-msg').textContent = err.code === 'auth/network-request-failed' ? '로그인은 인터넷 연결이 필요해요.' : '이메일 또는 비밀번호를 확인해 주세요.';
+                }
+            };
+            $('logout-btn').onclick = () => signOut(auth);
         };
+
+        // --- 고정 지출 ---
+        let rules = [];
+        const rulesRef = () => doc(db, 'settings/recurring');
+        function startRecurring() {
+            onSnapshot(rulesRef(), { includeMetadataChanges: true }, snap => {
+                rules = snap.data()?.list || [];
+                renderRules();
+                // 서버에서 확인한 최신 목록일 때만 자동 등록 (중복·되살아남 방지)
+                if (!snap.metadata.fromCache && !snap.metadata.hasPendingWrites) applyRules();
+            });
+            $('recurring-form').onsubmit = e => {
+                e.preventDefault();
+                const rule = { id: Date.now().toString(36), day: Number($('rec-day').value), category: $('rec-category').value,
+                    item: $('rec-item').value.trim(), amount: Number($('rec-amount').value), start: dayjs().format('YYYY-MM'),
+                    last: $('rec-skip').checked ? dayjs().format('YYYY-MM') : '' };
+                setDoc(rulesRef(), { list: [...rules, rule] }).catch(console.error);
+                e.target.reset();
+            };
+        }
+        function applyRules() {
+            const today = dayjs().format('YYYY-MM-DD');
+            const batch = writeBatch(db);
+            let changed = false;
+            const next = rules.map(rule => {
+                let month = rule.last ? dayjs(rule.last + '-01').add(1, 'month') : dayjs(rule.start + '-01');
+                let last = rule.last;
+                while (true) {
+                    const date = month.date(Math.min(rule.day, month.daysInMonth())).format('YYYY-MM-DD');
+                    if (date > today) break;
+                    last = month.format('YYYY-MM');
+                    batch.set(doc(db, SHARED_ENTRIES_PATH, `rec_${rule.id}_${last}`), { date, category: rule.category, item: rule.item, amount: rule.amount, timestamp: new Date().toISOString() });
+                    changed = true;
+                    month = month.add(1, 'month');
+                }
+                return { ...rule, last };
+            });
+            if (!changed) return;
+            batch.set(rulesRef(), { list: next });
+            batch.commit().catch(console.error);
+        }
+        function renderRules() {
+            const list = $('recurring-list');
+            list.innerHTML = rules.map(x => `<li class="flex justify-between items-center p-3 border border-slate-100 rounded-xl">
+                <span class="flex-grow font-bold text-sm">매월 ${Number(x.day)}일 · ${esc(x.item)} <small class="text-slate-400">(${esc(x.category)})</small></span>
+                <span><b>${Number(x.amount).toLocaleString()}원</b> <button data-id="${esc(x.id)}" class="ml-2 text-rose-500 text-xs font-black">삭제</button></span></li>`).join('')
+                || '<li class="text-sm text-slate-400">등록된 고정 지출이 없어요.</li>';
+            list.querySelectorAll('button').forEach(btn => btn.onclick = () => {
+                if (confirm('고정 지출을 삭제할까요? 이미 기록된 내역은 남아요.')) setDoc(rulesRef(), { list: rules.filter(x => x.id !== btn.dataset.id) }).catch(console.error);
+            });
+        }
+        window.openRecurring = () => {
+            $('rec-category').innerHTML = '<option value="" disabled selected>카테고리</option>' + window.categoryList.filter(c => !c.isTemp).map(c => `<option>${esc(c.name)}</option>`).join('');
+            $('recurring-modal').classList.replace('hidden', 'flex');
+        };
+
         const esc = v => String(v ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
         const COLORS = ['#6366f1','#f43f5e','#f59e0b','#10b981','#0ea5e9','#8b5cf6','#f97316','#64748b'];
         const colorOf = n => COLORS[Math.max(0, window.categoryList.findIndex(c => c.name === n)) % COLORS.length];
-        const short = n => n >= 10000 ? +(n / 10000).toFixed(1) + '만' : n.toLocaleString();
+        const short = n => n >= 1e8 ? +(n / 1e8).toFixed(1) + '억' : n >= 10000 ? +(n / 10000).toFixed(1) + '만' : n.toLocaleString();
 
         function startDataSync() {
             const settingsRef = doc(db, SHARED_SETTINGS_PATH);
@@ -475,6 +543,14 @@
         .day-header { font-weight: bold; padding: 10px 0; font-size: 0.75rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; }
         .day-cell { padding: 6px; height: 90px; background-color: #fff; border-radius: 8px; cursor: pointer; border: 1px solid #f1f5f9; display: flex; flex-direction: column; align-items: flex-start; transition: all 0.2s; position: relative; }
         .day-cell:hover:not(.empty-cell) { background-color: #f1f5f9; border-color: #cbd5e1; transform: translateY(-1px); }
+        /* 큰 금액이 화면 밖으로 나가지 않도록 */
+        .calendar-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+        .day-cell, .max-w-7xl .grid > * { min-width: 0; }
+        .total-amount, #total-sum, #modal-total-sum, #category-container-sidebar span, li span, li b { overflow-wrap: anywhere; min-width: 0; }
+        #category-container-sidebar .flex, li.flex, #modal-total-sum { flex-wrap: wrap; gap: 4px; }
+        li .flex-grow { min-width: 0; flex-basis: 8rem; overflow-wrap: anywhere; }
+        li .flex-grow + div { margin-left: auto; max-width: 100%; }
+        #total-sum { max-width: 100%; text-align: right; }
         .empty-cell { background-color: transparent; cursor: default; border: none; }
         .date-number { font-weight: 700; font-size: 0.8rem; color: #64748b; }
         .total-amount { font-size: 0.7rem; color: #f43f5e; font-weight: 800; width: 100%; text-align: right; margin-top: auto; }
@@ -580,13 +656,39 @@
         </div>
     </div>
 
+    <div id="login-screen" class="fixed inset-0 bg-slate-50 items-center justify-center p-6" style="display:flex;z-index:200">
+        <form id="login-form" class="w-full max-w-sm space-y-3">
+            <h2 class="text-2xl font-black text-center">내 가계부 로그인</h2>
+            <input type="email" id="login-email" placeholder="이메일" autocomplete="username" required class="w-full p-3 bg-white border border-slate-200 rounded-lg text-sm font-bold">
+            <input type="password" id="login-pw" placeholder="비밀번호" autocomplete="current-password" required class="w-full p-3 bg-white border border-slate-200 rounded-lg text-sm font-bold">
+            <button class="w-full bg-indigo-600 text-white p-3 rounded-lg font-bold">로그인</button>
+            <p id="login-msg" class="text-sm text-center text-rose-500"></p>
+        </form>
+    </div>
+
+    <div id="recurring-modal" class="modal-backdrop hidden fixed inset-0 bg-slate-900/60 items-center justify-center z-50 p-4">
+        <div class="bg-white rounded-2xl w-full max-w-md p-6 space-y-4 overflow-y-auto" style="max-height:85vh">
+            <div class="flex justify-between"><h3 class="text-xl font-black">고정 지출</h3>
+                <button type="button" onclick="this.closest('#recurring-modal').classList.replace('flex','hidden')" class="text-2xl text-slate-400">✕</button></div>
+            <form id="recurring-form" class="space-y-2">
+                <input type="number" id="rec-day" min="1" max="31" placeholder="매월 며칠 (1~31)" required class="w-full p-3 bg-white border border-slate-200 rounded-lg text-sm font-bold">
+                <select id="rec-category" required class="w-full p-3 bg-white border border-slate-200 rounded-lg text-sm font-bold"></select>
+                <input type="text" id="rec-item" placeholder="내용 (예: 통신비)" required class="w-full p-3 bg-white border border-slate-200 rounded-lg text-sm font-bold">
+                <input type="number" id="rec-amount" min="1" placeholder="금액" required class="w-full p-3 bg-white border border-slate-200 rounded-lg text-sm font-bold">
+                <label class="flex gap-2 text-sm"><input type="checkbox" id="rec-skip"> 이번 달은 이미 입력했어요</label>
+                <button class="w-full bg-indigo-600 text-white p-3 rounded-lg font-bold">등록</button>
+            </form>
+            <ul id="recurring-list" class="space-y-2"></ul>
+        </div>
+    </div>
+
     <!-- 상단 상태바 -->
     <div class="bg-slate-900 text-white text-[10px] p-2 px-6 fixed top-0 left-0 right-0 z-[100] flex justify-between items-center font-bold tracking-tighter opacity-90">
         <div class="flex items-center space-x-2">
             <span id="sync-status" class="text-yellow-400 uppercase font-black">동기화 대기 중...</span>
         </div>
         <div class="flex items-center space-x-1 opacity-50">
-            <span>모드:</span>
+            <button id="logout-btn" class="underline mr-2">로그아웃</button>
             <span id="user-id">...</span>
         </div>
     </div>
@@ -628,6 +730,7 @@
                         <h2 class="text-lg font-black text-indigo-600 flex items-center">
                             <span class="mr-2">02.</span> 카테고리 요약
                         </h2>
+                        <button onclick="window.openRecurring()" class="ml-auto mr-2 text-[10px] font-black text-indigo-400 bg-indigo-50 px-2 py-1 rounded-md">고정 지출</button>
                         <button onclick="window.openCategoryManager()" class="text-[10px] font-black text-indigo-400 bg-indigo-50 px-2 py-1 rounded-md hover:bg-indigo-100 uppercase">설정</button>
                     </div>
                     <div id="category-container-sidebar" class="space-y-3">
